@@ -16,10 +16,10 @@
 #define PIN_I2S1_DOUT   1
 #define PIN_SPDIF_IN    18
 
-#define SAMPLE_RATE     44100.0f
+#define SAMPLE_RATE     48000.0f
 #define NUM_BANDS       20
 #define FRAMES_PER_BUF  256
-#define MAX_DELAY_SAMPLES 1400
+#define MAX_DELAY_SAMPLES 1500
 #define SPDIF_BUF_LEN   4096
 
 typedef struct { float freq, q, gain; } eq_band_t;
@@ -46,7 +46,7 @@ static biquad_t eqFilters[NUM_BANDS], hpfMain1, hpfMain2, lpfSub1, lpfSub2, shel
 static float delayBufMainL[MAX_DELAY_SAMPLES], delayBufMainR[MAX_DELAY_SAMPLES], delayBufSub[MAX_DELAY_SAMPLES];
 static int delayIdx = 0;
 
-static volatile int16_t spdifRing[SPDIF_BUF_LEN * 2];
+static volatile int32_t spdifRing[SPDIF_BUF_LEN * 2];
 static volatile uint32_t spdifHead = 0, spdifTail = 0;
 static i2s_chan_handle_t tx_chan0, rx_chan0, tx_chan1;
 
@@ -103,7 +103,7 @@ static rmt_symbol_word_t spdif_raw_syms[512];
 static uint32_t spdif_shift = 0;
 static uint8_t spdif_half_bit = 0, spdif_bit_cnt = 0;
 static bool spdif_synced = false;
-static int16_t spdif_left = 0;
+static int32_t spdif_left = 0;
 
 static void decode_spdif_symbols(const rmt_symbol_word_t *syms, size_t count) {
     for (size_t i = 0; i < count; i++) {
@@ -119,14 +119,15 @@ static void decode_spdif_symbols(const rmt_symbol_word_t *syms, size_t count) {
                     spdif_shift = (spdif_shift >> 1) | 0x80000000UL; spdif_bit_cnt++; spdif_half_bit = 0;
                 }
                 if (spdif_bit_cnt == 28) {
-                    int16_t pcm16 = (int16_t)((spdif_shift >> 12) & 0xFFFF);
+                    // Извлекаем все 24 бита звука и сдвигаем в 32-битный формат
+                    int32_t pcm32 = (int32_t)((spdif_shift >> 4) & 0x00FFFFFF) << 8;
                     static bool isRight = false;
-                    if (!isRight) spdif_left = pcm16;
+                    if (!isRight) spdif_left = pcm32;
                     else {
                         uint32_t next = (spdifHead + 1) % SPDIF_BUF_LEN;
                         if (next != spdifTail) {
                             spdifRing[spdifHead * 2] = spdif_left;
-                            spdifRing[spdifHead * 2 + 1] = pcm16;
+                            spdifRing[spdifHead * 2 + 1] = pcm32;
                             spdifHead = next;
                         }
                     }
@@ -156,14 +157,13 @@ static void init_spdif_direct(void) {
     rmt_receive_config_t rx_cfg = { .signal_range_min_ns = 100, .signal_range_max_ns = 1000 };
     rmt_receive(spdif_rx_chan, spdif_raw_syms, sizeof(spdif_raw_syms), &rx_cfg);
 }
-
 static void init_i2s_ports(void) {
     i2s_chan_config_t chan0_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan0_cfg.auto_clear = true;
     i2s_new_channel(&chan0_cfg, &tx_chan0, &rx_chan0);
     i2s_std_config_t std0_cfg = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(44100),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(48000),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = { .mclk = I2S_GPIO_UNUSED, .bclk = PIN_I2S0_BCLK, .ws = PIN_I2S0_LRCK,
                       .dout = PIN_I2S0_DOUT, .din = PIN_I2S0_DIN, .invert_flags = { false, false, false } }
     };
@@ -176,8 +176,8 @@ static void init_i2s_ports(void) {
     chan1_cfg.auto_clear = true;
     i2s_new_channel(&chan1_cfg, &tx_chan1, NULL);
     i2s_std_config_t std1_cfg = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(44100),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(48000),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = { .mclk = I2S_GPIO_UNUSED, .bclk = PIN_I2S1_BCLK, .ws = PIN_I2S1_LRCK,
                       .dout = PIN_I2S1_DOUT, .din = I2S_GPIO_UNUSED, .invert_flags = { false, false, false } }
     };
@@ -186,15 +186,15 @@ static void init_i2s_ports(void) {
 }
 
 static void dsp_audio_task(void *arg) {
-    int16_t btBuf[FRAMES_PER_BUF * 2], outMain[FRAMES_PER_BUF * 2], outSub[FRAMES_PER_BUF * 2];
+    int32_t btBuf[FRAMES_PER_BUF * 2], outMain[FRAMES_PER_BUF * 2], outSub[FRAMES_PER_BUF * 2];
     size_t bytesRead = 0, bytesWritten = 0;
     float resamplePhase = 0.0f, prevL = 0, prevR = 0, currL = 0, currR = 0;
-    const float baseRatio = 48000.0f / 44100.0f;
+    const float scaleIn = 1.0f / 2147483648.0f;
 
     while (1) {
         i2s_channel_read(rx_chan0, btBuf, sizeof(btBuf), &bytesRead, portMAX_DELAY);
         bool btActiveNow = false;
-        for (int i = 0; i < FRAMES_PER_BUF * 2; i += 8) if (abs(btBuf[i]) > 25) { btActiveNow = true; break; }
+        for (int i = 0; i < FRAMES_PER_BUF * 2; i += 8) if (llabs((long long)btBuf[i]) > 1500000LL) { btActiveNow = true; break; }
         int64_t nowMs = esp_timer_get_time() / 1000;
         if (btActiveNow) lastBtSignalTime = nowMs;
 
@@ -202,30 +202,33 @@ static void dsp_audio_task(void *arg) {
         else if (cfg.inputMode == 2) activeSource = 2;
         else activeSource = (btActiveNow || (nowMs - lastBtSignalTime < cfg.autoReturnSec * 1000)) ? 2 : 1;
 
-                float volGain = (!cfg.powerOn || cfg.muted) ? 0.0f : (cfg.masterVol * cfg.masterVol);
-        int dMain = (int)(cfg.mainDelayMs * 44.1f), dSub = (int)(cfg.subDelayMs * 44.1f);
+        float volGain = (!cfg.powerOn || cfg.muted) ? 0.0f : (cfg.masterVol * cfg.masterVol);
+        int dMain = (int)(cfg.mainDelayMs * 48.0f), dSub = (int)(cfg.subDelayMs * 48.0f);
         if (dMain >= MAX_DELAY_SAMPLES) dMain = MAX_DELAY_SAMPLES - 1;
         if (dSub >= MAX_DELAY_SAMPLES) dSub = MAX_DELAY_SAMPLES - 1;
 
         for (int i = 0; i < FRAMES_PER_BUF; i++) {
             float inL = 0.0f, inR = 0.0f;
             if (activeSource == 2) {
-                inL = btBuf[i * 2] / 32768.0f; inR = btBuf[i * 2 + 1] / 32768.0f;
+                // Bluetooth 32 бит / 48 кГц бит-в-бит
+                inL = (float)btBuf[i * 2] * scaleIn;
+                inR = (float)btBuf[i * 2 + 1] * scaleIn;
             } else {
+                // Оптика 24 бита / 48 кГц (мягкая микро-подстройка под кварц ТВ)
                 uint32_t avail = (spdifHead - spdifTail + SPDIF_BUF_LEN) % SPDIF_BUF_LEN;
-                resamplePhase += (baseRatio + ((float)avail - (SPDIF_BUF_LEN / 2)) * 0.00002f);
+                resamplePhase += (1.0f + ((float)avail - (SPDIF_BUF_LEN / 2)) * 0.000015f);
                 while (resamplePhase >= 1.0f) {
                     resamplePhase -= 1.0f; prevL = currL; prevR = currR;
                     if (spdifTail != spdifHead) {
-                        currL = spdifRing[spdifTail * 2] / 32768.0f;
-                        currR = spdifRing[spdifTail * 2 + 1] / 32768.0f;
+                        currL = (float)spdifRing[spdifTail * 2] * scaleIn;
+                        currR = (float)spdifRing[spdifTail * 2 + 1] * scaleIn;
                         spdifTail = (spdifTail + 1) % SPDIF_BUF_LEN;
                     } else { currL = 0.0f; currR = 0.0f; }
                 }
                 inL = prevL + (currL - prevL) * resamplePhase;
                 inR = prevR + (currR - prevR) * resamplePhase;
             }
-            if (fabsf(inL) > 0.001f || fabsf(inR) > 0.001f) lastAudioTime = nowMs;
+            if (fabsf(inL) > 0.0005f || fabsf(inR) > 0.0005f) lastAudioTime = nowMs;
 
             inL = run_bq_L(&shelfBass, inL); inR = run_bq_R(&shelfBass, inR);
             float mL = run_bq_L(&hpfMain2, run_bq_L(&hpfMain1, inL));
@@ -247,8 +250,8 @@ static void dsp_audio_task(void *arg) {
             if (fMR > 0.99f) fMR = 0.99f; else if (fMR < -0.99f) fMR = -0.99f;
             if (fS  > 0.99f) fS  = 0.99f; else if (fS  < -0.99f) fS  = -0.99f;
 
-            outMain[i * 2] = (int16_t)(fML * 32767.0f); outMain[i * 2 + 1] = (int16_t)(fMR * 32767.0f);
-            outSub[i * 2]  = (int16_t)(fS  * 32767.0f); outSub[i * 2 + 1]  = (int16_t)(fS  * 32767.0f);
+            outMain[i * 2] = (int32_t)(fML * 2147483000.0f); outMain[i * 2 + 1] = (int32_t)(fMR * 2147483000.0f);
+            outSub[i * 2]  = (int32_t)(fS  * 2147483000.0f); outSub[i * 2 + 1]  = (int32_t)(fS  * 2147483000.0f);
         }
         i2s_channel_write(tx_chan0, outMain, sizeof(outMain), &bytesWritten, portMAX_DELAY);
         i2s_channel_write(tx_chan1, outSub,  sizeof(outSub),  &bytesWritten, portMAX_DELAY);

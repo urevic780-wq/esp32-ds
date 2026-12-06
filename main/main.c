@@ -1,3 +1,6 @@
+#pragma GCC diagnostic warning "-Wall"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>

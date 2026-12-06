@@ -202,7 +202,7 @@ static void dsp_audio_task(void *arg) {
         else if (cfg.inputMode == 2) activeSource = 2;
         else activeSource = (btActiveNow || (nowMs - lastBtSignalTime < cfg.autoReturnSec * 1000)) ? 2 : 1;
 
-        float volGain = (!cfg.powerOn || cfg.muted) ? 0.0f : (cfg.masterVol * cfg.masterVol);
+                float volGain = (!cfg.powerOn || cfg.muted) ? 0.0f : (cfg.masterVol * cfg.masterVol);
         int dMain = (int)(cfg.mainDelayMs * 44.1f), dSub = (int)(cfg.subDelayMs * 44.1f);
         if (dMain >= MAX_DELAY_SAMPLES) dMain = MAX_DELAY_SAMPLES - 1;
         if (dSub >= MAX_DELAY_SAMPLES) dSub = MAX_DELAY_SAMPLES - 1;
@@ -227,3 +227,30 @@ static void dsp_audio_task(void *arg) {
             }
             if (fabsf(inL) > 0.001f || fabsf(inR) > 0.001f) lastAudioTime = nowMs;
 
+            inL = run_bq_L(&shelfBass, inL); inR = run_bq_R(&shelfBass, inR);
+            float mL = run_bq_L(&hpfMain2, run_bq_L(&hpfMain1, inL));
+            float mR = run_bq_R(&hpfMain2, run_bq_R(&hpfMain1, inR));
+            for (int b = 0; b < 14; b++) { mL = run_bq_L(&eqFilters[b], mL); mR = run_bq_R(&eqFilters[b], mR); }
+
+            float s = run_bq_L(&lpfSub2, run_bq_L(&lpfSub1, (inL + inR) * 0.5f));
+            for (int b = 14; b < NUM_BANDS; b++) s = run_bq_L(&eqFilters[b], s);
+            if (cfg.subInvert) s = -s;
+
+            delayBufMainL[delayIdx] = mL; delayBufMainR[delayIdx] = mR; delayBufSub[delayIdx] = s;
+            int idxM = (delayIdx - dMain + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES;
+            int idxS = (delayIdx - dSub  + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES;
+            delayIdx = (delayIdx + 1) % MAX_DELAY_SAMPLES;
+
+            float fML = delayBufMainL[idxM] * volGain, fMR = delayBufMainR[idxM] * volGain;
+            float fS  = delayBufSub[idxS] * volGain * cfg.subVol;
+            if (fML > 0.99f) fML = 0.99f; else if (fML < -0.99f) fML = -0.99f;
+            if (fMR > 0.99f) fMR = 0.99f; else if (fMR < -0.99f) fMR = -0.99f;
+            if (fS  > 0.99f) fS  = 0.99f; else if (fS  < -0.99f) fS  = -0.99f;
+
+            outMain[i * 2] = (int16_t)(fML * 32767.0f); outMain[i * 2 + 1] = (int16_t)(fMR * 32767.0f);
+            outSub[i * 2]  = (int16_t)(fS  * 32767.0f); outSub[i * 2 + 1]  = (int16_t)(fS  * 32767.0f);
+        }
+        i2s_channel_write(tx_chan0, outMain, sizeof(outMain), &bytesWritten, portMAX_DELAY);
+        i2s_channel_write(tx_chan1, outSub,  sizeof(outSub),  &bytesWritten, portMAX_DELAY);
+    }
+}

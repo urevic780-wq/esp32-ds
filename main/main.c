@@ -71,7 +71,7 @@ typedef struct {
 } dsp_config_t;
 
 static dsp_config_t cfg;
-static int activeSource = 1; // 1 = Оптика, 2 = BT
+static int __attribute__((unused)) activeSource = 1; // 1 = Оптика, 2 = BT
 static int learnIrSlot = -1; // -1 = нет обучения, 0..4 = ждём кнопку пульта
 static int64_t lastBtSignalTime = 0;
 static int64_t lastAudioTime = 0;
